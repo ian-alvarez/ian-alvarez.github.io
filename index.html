@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>MHO-C303 Time Sync Fix</title>
+  <meta name="viewport" content="width=480">
+  <style>
+    body { max-width: 500px; margin: 0 auto; font-family: Roboto, Arial, sans-serif; padding: 20px; background: #f0f2f5; color: #1c1e21; }
+    fieldset { border: none; background: white; border-radius: 12px; margin-bottom: 15px; padding: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+    legend { font-weight: bold; font-size: 1.1em; color: #007bff; }
+    button { width: 100%; padding: 14px; background: #007bff; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 1em; transition: background 0.2s; }
+    button:hover { background: #0056b3; }
+    input[type="number"] { width: 95%; padding: 10px; border: 1px solid #ddd; border-radius: 6px; margin: 10px 0; font-size: 1em; }
+    .preview { background: #fff9c4; padding: 10px; border-radius: 6px; font-size: 0.9em; margin-top: 10px; border: 1px solid #fbc02d; text-align: center; }
+    #console { background: #282c34; color: #61dafb; padding: 15px; border-radius: 8px; font-family: 'Courier New', monospace; font-size: 12px; min-height: 40px; overflow-wrap: break-word; }
+    .switch-row { display: flex; align-items: center; justify-content: space-between; margin: 10px 0; }
+    .note { font-size: 14px; color: #666; }
+  </style>
+</head>
+<body>
+  <h2 style="text-align: center;">Xiaomi MHO-C303 Time Sync</h2>
+  <p class="note">Fixes the "Negative Timezone" and "16-minute" bugs</p>
+
+  <fieldset>
+    <legend>Time Sync</legend>
+    <label>Base Time Zone (e.g. -6 for UTC-6):</label>
+    <input type="number" id="zone" value="-6" step="1" oninput="updatePreview()">
+    
+    <div class="switch-row">
+        <label for="dst">Daylight Savings (+1h)</label>
+        <input type="checkbox" id="dst" onchange="updatePreview()" style="width: 20px; height: 20px;">
+    </div>
+
+    <div class="preview" id="previewText">Preview: --:--</div>
+    <br>
+    <button onclick="updateTime()">Sync Time to Clock</button>
+  </fieldset>
+
+  <fieldset>
+    <legend>Unit Settings</legend>
+    <div class="switch-row">
+        <label><input type="radio" id="c" name="unit" value="0" checked> Celsius (°C)</label>
+        <label><input type="radio" id="f" name="unit" value="1"> Fahrenheit (°F)</label>
+    </div>
+    <button onclick="updateUnit()" style="background: #e67c0a;">Update Display Units</button>
+  </fieldset>
+
+  <div id="console">Ready. Connect your clock via Bluetooth.</div>
+
+<script>
+const TIME_SERVICE = 'ebe0ccb0-7a0a-4b0c-8a1a-6ff2997da3a6';
+const TIME_CHAR = 'ebe0ccb7-7a0a-4b0c-8a1a-6ff2997da3a6';
+const UNIT_CHAR = 'ebe0ccbe-7a0a-4b0c-8a1a-6ff2997da3a6';
+
+function log(m) { document.getElementById('console').innerText = m; }
+
+// Live preview of what will be sent
+function updatePreview() {
+    let tz = parseInt(document.getElementById('zone').value) || 0;
+    let dst = document.getElementById('dst').checked ? 1 : 0;
+    let totalOffset = tz + dst;
+    
+    let now = new Date();
+    // Calculate simulated local time
+    let previewDate = new Date(now.getTime() + (now.getTimezoneOffset() * 60000) + (totalOffset * 3600000));
+    
+    document.getElementById('previewText').innerText = "Clock will be set to: " + 
+        previewDate.getHours().toString().padStart(2, '0') + ":" + 
+        previewDate.getMinutes().toString().padStart(2, '0') + ":" + 
+        previewDate.getSeconds().toString().padStart(2, '0');
+}
+
+async function getChar(serviceId, charId) {
+  if (!navigator.bluetooth) {
+    throw "Bluetooth not supported! Use Chrome, Edge, or Bluefy on iOS.";
+  }
+  const device = await navigator.bluetooth.requestDevice({
+    acceptAllDevices: true, optionalServices: [serviceId]
+  });
+  log("Connecting to device...");
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(serviceId);
+  return await service.getCharacteristic(charId);
+}
+
+async function updateTime() {
+  try {
+    const characteristic = await getChar(TIME_SERVICE, TIME_CHAR);
+    let tz = parseInt(document.getElementById('zone').value) || 0;
+    let dst = document.getElementById('dst').checked ? 1 : 0;
+    
+    // The Fix: Pre-apply offset and set Zone Byte to 0
+    // This bypasses the 16-minute firmware bug
+    let totalOffsetHours = tz + dst;
+    const localSeconds = Math.floor(Date.now() / 1000) + (totalOffsetHours * 3600);
+    
+    const buffer = new ArrayBuffer(5);
+    const view = new DataView(buffer);
+    view.setUint32(0, localSeconds, true); // Little Endian Timestamp
+    view.setUint8(4, 0); // Always 0 Zone offset
+    
+    await characteristic.writeValue(buffer);
+    log("Success! Clock synchronized.");
+  } catch (e) { 
+    log("Error: " + e.message);
+    console.error(e);
+  }
+}
+
+async function updateUnit() {
+  try {
+    const characteristic = await getChar(TIME_SERVICE, UNIT_CHAR);
+    const unitValue = parseInt(document.querySelector('input[name="unit"]:checked').value);
+    const buffer = new ArrayBuffer(1);
+    new DataView(buffer).setUint8(0, unitValue);
+    await characteristic.writeValue(buffer);
+    log("Unit updated successfully!");
+  } catch (e) { log("Error: " + e.message); }
+}
+
+// Auto-detect timezone on load and start preview
+let autoTZ = -(new Date().getTimezoneOffset() / 60);
+document.getElementById('zone').value = Math.floor(autoTZ);
+// If there's a remainder (like .5), check the DST box as a guess
+if (autoTZ % 1 !== 0) document.getElementById('dst').checked = true;
+updatePreview();
+setInterval(updatePreview, 1000); // Keep preview clock ticking
+</script>
+</body>
+</html>
